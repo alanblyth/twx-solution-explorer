@@ -5,9 +5,10 @@ import type { EntityPermissionReport, ServiceReport } from './permission-check.t
 import { ISSUE_TEXT } from './permissions.ts';
 import type { MemberEntity } from './extension-graph.ts';
 import type { ServiceCaller } from './service-usage.ts';
+import type { CombinedAccessFinding } from './permission-combinations.ts';
 import type { TwxApi } from './twx-api.ts';
 
-/** Collapsible bar at the bottom of a tab: the permissions of the selected entity's services, with the two issues flagged. */
+/** Collapsible bar at the bottom of a tab: service permissions and effective combined-access issues for an entity. */
 @Component({
   selector: 'se-permissions-panel',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -44,7 +45,7 @@ import type { TwxApi } from './twx-api.ts';
                 <thead><tr><th>Service</th><th title="ServiceInvoke held by System">System</th><th>Others who may invoke</th><th>Called by services</th><th>Called from UI</th></tr></thead>
                 <tbody>
                   @for (row of shownServices(); track row.service) {
-                    <tr [class.issue]="row.issues.length">
+                    <tr [class.issue]="row.issues.length || row.combinedAccess.length">
                       <td><b>{{ row.service }}</b> <span class="pill">{{ row.origin }}</span></td>
                       <td [class]="'sys-' + row.invoke.system">{{ systemText(row.invoke.system) }}</td>
                       <td [title]="grantsText(row)">@for (who of row.invoke.others; track who) { <div>{{ who }}</div> } @empty { <span class="muted">nobody</span> }</td>
@@ -54,9 +55,24 @@ import type { TwxApi } from './twx-api.ts';
                     @for (issue of row.issues; track issue) {
                       <tr class="issue-text"><td colspan="5">⚠ {{ row.service }}: {{ issueText[issue] }}</td></tr>
                     }
+                    @for (finding of row.combinedAccess; track finding.user + finding.groups.join()) {
+                      <tr class="issue-text"><td colspan="5">⚠ {{ combinationText(finding) }}</td></tr>
+                    }
                   } @empty { <tr><td colspan="5" class="muted">{{ showAll() ? 'No services.' : 'No service is granted to anyone or called by anything. Tick "all services" to list them.' }}</td></tr> }
                 </tbody>
               </table>
+              @if (propertyCombinations().length) {
+                <h4>Potential combined access to properties</h4>
+                @for (finding of propertyCombinations(); track finding.user + finding.label) {
+                  <details class="combination">
+                    <summary>⚠ {{ combinationText(finding) }}</summary>
+                    @for (requirement of finding.prerequisites; track requirement.permission + requirement.resource) {
+                      <div><b>{{ requirement.permission }}{{ requirement.resource ? ' (' + requirement.resource + ')' : '' }}:</b> {{ requirement.status }}</div>
+                      @for (evidence of requirement.evidence; track evidence) { <div class="evidence">{{ evidence }}</div> }
+                    }
+                  </details>
+                }
+              }
               <p class="muted note">Grants read from {{ current.sources.join(', ') }}. Callers are found in the scripts of every Thing, template and shape you can see; UI calls in mashup data sources and, by name, in extension widget JavaScript (an Angular bundle builds its URLs at run time).</p>
             }
           }
@@ -79,6 +95,10 @@ import type { TwxApi } from './twx-api.ts';
     tr.issue-text td { color: #8a5a00; background: #fffaf0; border-top: 0; font-size: 11.5px; }
     .sys-yes { color: #2e7d32; } .sys-no, .sys-denied { color: #b3261e; font-weight: 600; } .sys-unknown { color: #6b7782; }
     .note { margin: 4px 0; font-size: 11.5px; }
+    h4 { margin: 10px 0 4px; }
+    .combination { margin: 5px 0; font-size: 11.5px; }
+    .combination summary { cursor: pointer; color: #8a5a00; font-weight: 600; }
+    .evidence { padding-left: 12px; color: #6b7782; }
     a { color: #1565c0; cursor: pointer; text-decoration: underline; }
   `],
 })
@@ -98,11 +118,14 @@ export class PermissionsPanelComponent {
   private ticket = 0;
   private loading: MemberEntity | null = null;
 
-  protected readonly issueCount = computed(() => (this.report()?.services ?? []).reduce((count, row) => count + row.issues.length, 0));
+  protected readonly issueCount = computed(() => (this.report()?.services ?? []).reduce((count, row) => count + row.issues.length, 0)
+    + (this.report()?.combinations.length ?? 0));
   protected readonly shownServices = computed<ServiceReport[]>(() => {
     const rows = this.report()?.services ?? [];
-    return this.showAll() ? rows : rows.filter((row) => row.issues.length || row.invoke.grants.length || row.callers.length || row.uiUsers.length);
+    return this.showAll() ? rows : rows.filter((row) => row.issues.length || row.combinedAccess.length || row.invoke.grants.length || row.callers.length || row.uiUsers.length);
   });
+  protected readonly propertyCombinations = computed(() => (this.report()?.combinations ?? [])
+    .filter((finding) => finding.capability.kind !== 'service-invoke'));
   protected readonly progressText = computed(() => {
     const { done, total } = this.progress();
     return total ? `reading scripts for callers ${done} / ${total}` : 'checking…';
@@ -139,6 +162,10 @@ export class PermissionsPanelComponent {
 
   protected openCaller(caller: ServiceCaller): void {
     this.openEntity.emit({ name: caller.name, type: caller.collection.replace(/s$/, '') });
+  }
+
+  protected combinationText(finding: CombinedAccessFinding): string {
+    return `${finding.user}: ${finding.label} only with ${finding.groups.join(' + ')}; neither the fixed baseline nor any one group grants the complete operation.`;
   }
 
   private async load(entity: MemberEntity): Promise<void> {

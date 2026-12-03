@@ -22,6 +22,8 @@ export interface Principal { name: string; type: string }
 /** One entry of a permission list, and where it was read. */
 export interface Grant extends Principal {
   permitted: boolean;
+  /** The matching runtime resource (`*` is every service/property/event), empty for visibility. */
+  resource?: string;
   /** Where the grant was read, for example "Thing CM.Api", "Template CM.Gateway.TT (its Things)" or "Things collection". */
   source: string;
 }
@@ -29,6 +31,9 @@ export interface Grant extends Principal {
 /** A permission list to read grants from: the body section and a label for it. */
 export interface PermissionSource {
   label: string;
+  /** For a shape source, the own services/properties to which its instance grants apply. */
+  serviceNames?: string[];
+  propertyNames?: string[];
   /** `runTimePermissions` or `instanceRunTimePermissions` (`{ permissions: [...] }`), or null. */
   runTime?: any;
   /** `visibilityPermissions` or `instanceVisibilityPermissions` (`{ Visibility: [...] }`), or null. */
@@ -39,12 +44,14 @@ export interface PermissionSource {
 export function runTimeGrants(sources: PermissionSource[], permission: string, resource: string): Grant[] {
   const grants: Grant[] = [];
   for (const source of sources) {
+    if (permission === 'ServiceInvoke' && source.serviceNames && !source.serviceNames.includes(resource)) continue;
+    if ((permission === 'PropertyRead' || permission === 'PropertyWrite') && source.propertyNames && !source.propertyNames.includes(resource)) continue;
     for (const entry of source.runTime?.permissions ?? []) {
       if (entry?.resourceName !== resource && entry?.resourceName !== '*') continue;
       for (const principal of entry[permission] ?? []) {
         if (!principal?.name) continue;
         const label = entry.resourceName === '*' ? `${source.label}, every service` : source.label;
-        grants.push({ name: principal.name, type: principal.type ?? 'User', permitted: principal.isPermitted !== false, source: label });
+        grants.push({ name: principal.name, type: principal.type ?? 'User', permitted: principal.isPermitted !== false, resource: entry.resourceName, source: label });
       }
     }
   }
@@ -57,7 +64,7 @@ export function visibilityGrants(sources: PermissionSource[]): Grant[] {
   for (const source of sources) {
     for (const principal of source.visibility?.Visibility ?? []) {
       if (!principal?.name) continue;
-      grants.push({ name: principal.name, type: principal.type ?? 'Organization', permitted: principal.isPermitted !== false, source: source.label });
+      grants.push({ name: principal.name, type: principal.type ?? 'Organization', permitted: true, source: source.label });
     }
   }
   return grants;
@@ -94,6 +101,7 @@ export class SecurityDirectory {
   private readonly roleMembers = new Map<string, Principal[]>();
   private readonly nestedGroups = new Map<string, string[]>();
   private readonly units = new Map<string, Principal[]>();   // "Org:Unit"
+  private readonly unitParents = new Map<string, string>();
   private readonly organizationUnits = new Map<string, string[]>();
   private readonly systemGroups = new Map<string, boolean>();
 
@@ -114,6 +122,9 @@ export class SecurityDirectory {
         const key = `${organization.name}:${unit?.name ?? unitName}`;
         unitNames.push(key);
         this.units.set(key, (unit?.members ?? []).filter((member: any) => member?.name).map((member: any) => ({ name: member.name, type: member.type ?? 'User' })));
+      }
+      for (const connection of organization.connections ?? []) {
+        if (connection?.from && connection?.to) this.unitParents.set(`${organization.name}:${connection.to}`, `${organization.name}:${connection.from}`);
       }
       this.organizationUnits.set(organization.name, unitNames);
     }
@@ -172,7 +183,7 @@ export class SecurityDirectory {
         return result;
       }
       case 'OrganizationalUnit':
-        return this.membersHolders(this.units.get(principal.name) ?? [], `unit ${principal.name}: `);
+        return this.unitHolders(principal.name);
       default:
         return { system: false, others: [`${principal.type} ${principal.name}`] };
     }
@@ -189,6 +200,19 @@ export class SecurityDirectory {
         // A user group is there for users, so it counts even before anyone joins; only a group of System alone does not.
         if (this.groupHasOthers(member.name)) result.others.push(`${prefix}group ${member.name}${this.groupIsEmpty(member.name) ? ' (no members yet)' : ''}`);
       }
+    }
+    return result;
+  }
+
+  /** A grant on a unit reaches direct members of that unit and of its ancestors, never its descendants. */
+  private unitHolders(unit: string): Holders {
+    const result: Holders = { system: false, others: [] };
+    const seen = new Set<string>();
+    let current: string | undefined = unit;
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      merge(result, this.membersHolders(this.units.get(current) ?? [], `unit ${current}: `));
+      current = this.unitParents.get(current);
     }
     return result;
   }
@@ -231,34 +255,44 @@ export interface AccessSummary {
 }
 
 /** Whether System holds the grants, and who else does. Without a directory only a grant to System itself is known. */
-export function summariseAccess(grants: Grant[], directory: SecurityDirectory | null): AccessSummary {
+export function summariseAccess(grants: Grant[], directory: SecurityDirectory | null, resource?: string): AccessSummary {
+  const applicable = grants;
   let systemAllowed = false;
   let systemDenied = false;
   const others: string[] = [];
-  for (const grant of grants) {
+  const holdersByGrant = new Map<Grant, Holders>();
+  for (const grant of applicable) {
     // Without the directory a user grant is still clear; any other principal counts as someone other than System.
     const holders: Holders = directory ? directory.holders(grant)
       : grant.type === 'User' && grant.name === SYSTEM_USER ? { system: true, others: [] }
       : { system: false, others: [`${grant.type === 'User' ? 'user' : grant.type} ${grant.name}`] };
-    if (holders.system) {
-      if (grant.permitted) systemAllowed = true;
-      else systemDenied = true;
-    }
+    holdersByGrant.set(grant, holders);
     if (grant.permitted && holders.others.length) {
       const who = !directory || grant.type === 'User' || grant.type === 'Group' ? holders.others.join(', ') : `${grant.type} ${grant.name} (${holders.others.join('; ')})`;
       others.push(who);
     }
   }
+  const systemGrants = resource
+    ? (() => {
+      const exact = applicable.filter((grant) => grant.resource === resource && holdersByGrant.get(grant)?.system);
+      return exact.length ? exact : applicable.filter((grant) => grant.resource === '*' && holdersByGrant.get(grant)?.system);
+    })()
+    : applicable.filter((grant) => holdersByGrant.get(grant)?.system);
+  for (const grant of systemGrants) {
+    if (grant.permitted) systemAllowed = true;
+    else systemDenied = true;
+  }
   const system: SystemAccess = systemDenied ? 'denied' : systemAllowed ? 'yes' : directory ? 'no' : 'unknown';
-  return { system, others: [...new Set(others)], grants };
+  return { system, others: [...new Set(others)], grants: applicable };
 }
 
 /** The issues the explorer flags on a service. */
-export type PermissionIssue = 'system-missing' | 'users-not-ui';
+export type PermissionIssue = 'system-missing' | 'users-not-ui' | 'combined-groups';
 
 export const ISSUE_TEXT: Record<PermissionIssue, string> = {
   'system-missing': 'Called by another service, but System lacks access: the call only works with the caller\'s own permissions, which a lower-level service should not need to grant.',
   'users-not-ui': 'Users are granted access, but no mashup, widget or Angular code calls it: the grant should not be needed.',
+  'combined-groups': 'A user can perform an effective operation only by combining multiple direct user-group assignments; neither the fixed baseline nor any one group grants the complete operation.',
 };
 
 export interface ServiceCheckInput {
