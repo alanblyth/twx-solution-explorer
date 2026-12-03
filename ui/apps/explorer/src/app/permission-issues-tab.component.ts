@@ -3,6 +3,7 @@ import { SHARED_STYLES } from './styles.ts';
 import { checkEntity, loadCheckContext } from './permission-check.ts';
 import { ISSUE_TEXT } from './permissions.ts';
 import type { PermissionIssue } from './permissions.ts';
+import type { CombinedAccessFinding } from './permission-combinations.ts';
 import { containerMembersFor } from './container-members.ts';
 import type { ContainerKind } from './container-members.ts';
 import { collectionOfType } from './models.ts';
@@ -13,14 +14,18 @@ import type { EntityRequest } from './containers-tab.component.ts';
 
 type Scope = ContainerKind | 'All';
 
-/** One service with an issue. */
-interface IssueRow { entity: MemberEntity; service: string; issue: PermissionIssue; detail: string }
+/** One effective operation with an issue. */
+interface IssueRow { entity: MemberEntity; service: string; issue: PermissionIssue; detail: string; combination?: CombinedAccessFinding }
 
 const CHECKED_TYPES = new Set(['Thing', 'ThingTemplate', 'ThingShape']);
-const ISSUE_LABEL: Record<PermissionIssue, string> = { 'system-missing': 'System lacks access', 'users-not-ui': 'Users granted, no UI calls it' };
+const ISSUE_LABEL: Record<PermissionIssue, string> = {
+  'system-missing': 'System lacks access',
+  'users-not-ui': 'Users granted, no UI calls it',
+  'combined-groups': 'Combined group access',
+};
 const MAX_OPTIONS = 300;
 
-/** The Permission Issues tab: finds services in a project, an extension or the whole platform that meet either issue. */
+/** The Permission Issues tab: finds services and effective group combinations in a project, extension or the platform. */
 @Component({
   selector: 'se-permission-issues-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -38,8 +43,9 @@ const MAX_OPTIONS = 300;
       <input class="filter" placeholder="Entity name contains" [value]="nameFilter()" (input)="nameFilter.set($any($event.target).value)"/>
       <label title="{{ issueText['system-missing'] }}"><input type="checkbox" [checked]="findSystemMissing()" (change)="findSystemMissing.set(!findSystemMissing())"/> System lacks access to a called service</label>
       <label title="{{ issueText['users-not-ui'] }}"><input type="checkbox" [checked]="findUsersNotUi()" (change)="findUsersNotUi.set(!findUsersNotUi())"/> Users granted, no UI calls it</label>
+      <label title="{{ issueText['combined-groups'] }}"><input type="checkbox" [checked]="findCombinedGroups()" (change)="findCombinedGroups.set(!findCombinedGroups())"/> effective access only with combined groups</label>
       <label title="Built-in platform services such as GetNamedProperties, which the platform grants to ComposerUsers by default"><input type="checkbox" [checked]="includeBuiltin()" (change)="includeBuiltin.set(!includeBuiltin())"/> include built-in services</label>
-      <button class="primary" (click)="search()" [disabled]="searching() || (scope() !== 'All' && !chosen()) || (!findSystemMissing() && !findUsersNotUi())">Search</button>
+      <button class="primary" (click)="search()" [disabled]="searching() || (scope() !== 'All' && !chosen()) || (!findSystemMissing() && !findUsersNotUi() && !findCombinedGroups())">Search</button>
       @if (searching()) {
         <button (click)="cancel()">Cancel</button>
         <progress [max]="progress().total || 1" [value]="progress().done"></progress>
@@ -66,16 +72,28 @@ const MAX_OPTIONS = 300;
           </div>
           @for (note of summary.notes; track note) { <p class="muted note">{{ note }}</p> }
           <table>
-            <thead><tr><th>Entity</th><th>Service</th><th>Issue</th><th>Details</th></tr></thead>
+            <thead><tr><th>Entity</th><th>Operation</th><th>Issue</th><th>Details</th></tr></thead>
             <tbody>
               @for (row of shownRows(); track $index) {
-                <tr (click)="open(row)" title="Open in the Entities tab">
+                <tr (click)="open(row)" title="Open in the Entities tab" [class.combined]="row.combination">
                   <td><a>{{ row.entity.name }}</a> <span class="pill">{{ row.entity.type }}</span></td>
                   <td><b>{{ row.service }}</b></td>
                   <td [title]="issueText[row.issue]"><span class="issue">⚠ {{ issueLabel[row.issue] }}</span></td>
-                  <td>{{ row.detail }}</td>
+                  <td>
+                    {{ row.detail }}
+                    @if (row.combination; as finding) {
+                      <details (click)="$event.stopPropagation()">
+                        <summary>Why {{ finding.user }} gets this access</summary>
+                        <div><b>Minimal group witness:</b> {{ finding.groups.join(' + ') }}</div>
+                        @for (requirement of finding.prerequisites; track requirement.permission + requirement.resource) {
+                          <div><b>{{ requirement.permission }}{{ requirement.resource ? ' (' + requirement.resource + ')' : '' }}:</b> {{ requirement.status }}</div>
+                          @for (evidence of requirement.evidence; track evidence) { <div class="evidence">{{ evidence }}</div> }
+                        }
+                      </details>
+                    }
+                  </td>
                 </tr>
-              } @empty { <tr><td colspan="4" class="muted">No service meets the chosen criteria.</td></tr> }
+              } @empty { <tr><td colspan="4" class="muted">No permission issue meets the chosen criteria.</td></tr> }
             </tbody>
           </table>
         } @else {
@@ -83,6 +101,7 @@ const MAX_OPTIONS = 300;
             Pick a project, an extension or every entity, choose the issues to look for, and press Search.
             <br>• <b>System lacks access</b>: {{ issueText['system-missing'] }}
             <br>• <b>Users granted, no UI calls it</b>: {{ issueText['users-not-ui'] }}
+            <br>• <b>Effective only with combined groups</b>: {{ issueText['combined-groups'] }}
           </p>
         }
       </div>
@@ -106,6 +125,10 @@ const MAX_OPTIONS = 300;
     .note { margin: 4px 0; font-size: 11.5px; }
     .pad { padding: 12px 0; line-height: 1.7; }
     progress { width: 140px; }
+    tr.combined td { background: #fffaf0; }
+    details { margin-top: 5px; }
+    summary { cursor: pointer; color: #8a5a00; font-weight: 600; }
+    .evidence { padding-left: 10px; color: #6b7782; font-size: 11.5px; }
   `],
 })
 export class PermissionIssuesTabComponent {
@@ -118,6 +141,7 @@ export class PermissionIssuesTabComponent {
   protected readonly chosen = signal<string | null>(null);
   protected readonly findSystemMissing = signal(true);
   protected readonly findUsersNotUi = signal(true);
+  protected readonly findCombinedGroups = signal(true);
   protected readonly includeBuiltin = signal(false);
   protected readonly searching = signal(false);
   protected readonly progress = signal({ phase: '', done: 0, total: 0 });
@@ -184,7 +208,9 @@ export class PermissionIssuesTabComponent {
     const ticket = ++this.ticket;
     const stale = (): boolean => this.cancelled || ticket !== this.ticket;
     const wanted = new Set<PermissionIssue>([
-      ...(this.findSystemMissing() ? ['system-missing' as const] : []), ...(this.findUsersNotUi() ? ['users-not-ui' as const] : []),
+      ...(this.findSystemMissing() ? ['system-missing' as const] : []),
+      ...(this.findUsersNotUi() ? ['users-not-ui' as const] : []),
+      ...(this.findCombinedGroups() ? ['combined-groups' as const] : []),
     ]);
     const nameNeedle = this.nameFilter().trim().toLowerCase();
     const includeBuiltin = this.includeBuiltin();
@@ -226,6 +252,19 @@ export class PermissionIssuesTabComponent {
               ? `Called by ${service.callers.map((caller) => `${caller.name}.${caller.service}`).join(', ')}. System: invoke ${service.invoke.system}, visibility ${report.visibility.system}.`
               : `Granted to ${service.invoke.others.join('; ')}.`;
             found.push({ entity: member, service: service.service, issue, detail });
+          }
+        }
+        if (wanted.has('combined-groups')) {
+          for (const finding of report.combinations) {
+            const service = report.services.find((candidate) => candidate.service === finding.capability.resource);
+            if (finding.capability.kind === 'service-invoke' && service?.origin === 'builtin' && !includeBuiltin) continue;
+            found.push({
+              entity: member,
+              service: finding.label,
+              issue: 'combined-groups',
+              combination: finding,
+              detail: `${finding.user} gets "${finding.label}" only with ${finding.groups.join(' + ')}; the fixed baseline and every single group do not provide the complete operation.`,
+            });
           }
         }
         this.progress.update((value) => ({ ...value, done: ++done }));

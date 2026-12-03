@@ -25,7 +25,14 @@ const directory = new SecurityDirectory({
     { name: 'App.PG.Provision', members: {} },
     { name: 'App.PG.Unused', members: {} },
   ],
-  organizations: [{ name: 'Everyone', organizationalUnits: { Everyone: { name: 'Everyone', members: [{ name: 'Users', type: 'Group' }] } } }],
+  organizations: [
+    { name: 'Everyone', organizationalUnits: { Everyone: { name: 'Everyone', members: [{ name: 'Users', type: 'Group' }] } } },
+    { name: 'Acme', connections: [{ from: '', to: 'Acme' }, { from: 'Acme', to: 'EMEA' }],
+      organizationalUnits: {
+        Acme: { name: 'Acme', members: [{ name: 'System', type: 'User' }] },
+        EMEA: { name: 'EMEA', members: [] },
+      } },
+  ],
 });
 
 test('a permission group reaches users through the roles that hold it, nested or not', () => {
@@ -67,6 +74,36 @@ test('an explicit deny that reaches System wins; without the directory System ac
   assert.equal(summariseAccess([{ name: 'System', type: 'User', permitted: true, source: 'x' }], null).system, 'yes');
   const visibility = visibilityGrants([{ label: 'Thing A', visibility: { Visibility: [allow('Everyone', 'Organization')] } }]);
   assert.equal(summariseAccess(visibility, directory).system, 'yes');
+  const childVisibility = visibilityGrants([{ label: 'Thing B', visibility: { Visibility: [allow('Acme:EMEA', 'OrganizationalUnit')] } }]);
+  assert.equal(summariseAccess(childVisibility, directory).system, 'yes', 'a child-unit grant reaches System in its ancestor unit');
+});
+
+test('a named resource grant wins over a wildcard deny, and a false visibility row still grants', () => {
+  const grants = [
+    { name: 'System', type: 'User', permitted: false, resource: '*', source: 'wildcard' },
+    { name: 'System', type: 'User', permitted: true, resource: 'Work', source: 'named' },
+  ];
+  assert.equal(summariseAccess(grants, directory, 'Work').system, 'yes');
+  const otherExact = [
+    { name: 'bob', type: 'User', permitted: false, resource: 'Work', source: 'other named' },
+    { name: 'System', type: 'User', permitted: true, resource: '*', source: 'System wildcard' },
+  ];
+  assert.equal(summariseAccess(otherExact, directory, 'Work').system, 'yes',
+    "a named grant for someone else does not hide System's wildcard grant");
+  const visibility = visibilityGrants([{ label: 'Thing A', visibility: { Visibility: [{ name: 'System', type: 'User', isPermitted: false }] } }]);
+  assert.equal(summariseAccess(visibility, directory).system, 'yes');
+});
+
+test('shape instance grants only apply to services and properties the shape supplies', () => {
+  const source = {
+    label: 'Shape S (its Things)',
+    serviceNames: ['ShapeWork'],
+    propertyNames: ['shapeValue'],
+    runTime: { permissions: [entry('*', [allow('System', 'User')])] },
+  };
+  assert.equal(runTimeGrants([source], 'ServiceInvoke', 'ShapeWork').length, 1);
+  assert.equal(runTimeGrants([source], 'ServiceInvoke', 'TemplateWork').length, 0);
+  assert.equal(runTimeGrants([source], 'PropertyRead', 'shapeValue').length, 0, 'the fixture only contains invoke grants');
 });
 
 test('the two issues', () => {
